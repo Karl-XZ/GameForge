@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import { generatePlayableHtml } from "@/lib/playableHtml";
 import { loadGameRecord, saveGameRecord } from "@/lib/store";
+import { editWithStudio, studioEnabled } from "@/lib/studio";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 800;
 
 export async function POST(req: Request) {
   try {
@@ -27,6 +28,13 @@ export async function POST(req: Request) {
 
     const language = (record.language === "en" ? "en" : "zh") as "en" | "zh";
     const model = String(body?.textModel ?? record.textModel ?? "").trim() || "gemini-3-flash-preview";
+
+    if (studioEnabled(model) && currentHtml.length > Number(process.env.GAMEFORGE_EDIT_STUDIO_CHARS || 40000)) {
+      const assets = Object.values(record.images?.assets || {}).map((f) => String(f).split('/').pop() || '').filter((f) => /^[\w.-]+$/.test(f));
+      const { html, report } = await editWithStudio({ gameId, html: currentHtml, instruction, language, assets });
+      const saved = await saveGameRecord(gameId, { gameHtml: html });
+      return NextResponse.json({ ok: true, gameId, gameHtml: html, record: saved, studio: report });
+    }
 
     // Keep the asset path convention stable so export/preview can rewrite it.
     const prompt =

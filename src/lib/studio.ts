@@ -16,18 +16,11 @@ export function studioEnabled(model: string) {
   return process.env.GAMEFORGE_STUDIO !== 'single' && !!process.env.DEEPSEEK_API_KEY && model.startsWith('deepseek/') && !!dshBinary();
 }
 
-export type StudioReport = { minutes: number; toolCalls: number; playtests: number; imagesViewed: number; revised: boolean; critique?: any; final?: string };
-
-export async function buildWithStudio(opts: { gameId: string; prompt: string; language: string; plan: any; assets: { id: string; type: string; file: string }[] }) {
-  const folder = path.join(dataRoot(), safeId(opts.gameId), 'studio', `origin-${Date.now()}`);
-  await fs.mkdir(path.join(folder, 'assets'), { recursive: true });
-  for (const asset of opts.assets) await fs.writeFile(path.join(folder, 'assets', asset.file), await readAssetFile(opts.gameId, asset.file));
-  const minutes = Number(process.env.GAMEFORGE_STUDIO_MINUTES || 30);
-  await fs.writeFile(path.join(folder, 'job.json'), JSON.stringify({ prompt: opts.prompt, language: opts.language, plan: opts.plan, assets: opts.assets, minutes }, null, 1));
+function runStudio(command: 'origin' | 'edit', folder: string): Promise<any> {
   const python = process.env.GAMEFORGE_PYTHON || 'python3';
   const signal = generationSignal();
-  const output = await new Promise<string>((resolve, reject) => {
-    const child = spawn(python, [path.join(process.cwd(), 'worker/studio.py'), 'origin', folder], { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return new Promise<any>((resolve, reject) => {
+    const child = spawn(python, [path.join(process.cwd(), 'worker/studio.py'), command, folder], { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (chunk) => { out += chunk; });
     child.stderr.on('data', (chunk) => { err = (err + chunk).slice(-4000); });
@@ -36,10 +29,35 @@ export async function buildWithStudio(opts: { gameId: string; prompt: string; la
     child.once('error', reject);
     child.once('exit', (code) => {
       signal?.removeEventListener('abort', abort);
-      if (code === 0) resolve(out); else reject(new Error(`Studio exited (${code}): ${err.split('\n').filter(Boolean).slice(-3).join(' | ').slice(0, 400)}`));
+      if (code !== 0) return reject(new Error(`Studio exited (${code}): ${err.split('\n').filter(Boolean).slice(-3).join(' | ').slice(0, 400)}`));
+      try { resolve(JSON.parse(out.trim().split('\n').pop() || '{}')); } catch (e) { reject(e); }
     });
   });
-  const report = JSON.parse(output.trim().split('\n').pop() || '{}');
+}
+
+/** A natural-language change to a large game: a dsh developer edits the file in place and playtests it,
+ *  instead of a model re-emitting the whole document (which does not fit one response for big games). */
+export async function editWithStudio(opts: { gameId: string; html: string; instruction: string; language: string; assets: string[] }) {
+  const folder = path.join(dataRoot(), safeId(opts.gameId), 'studio', `edit-${Date.now()}`);
+  await fs.mkdir(path.join(folder, 'assets'), { recursive: true });
+  for (const file of opts.assets) await fs.writeFile(path.join(folder, 'assets', file), await readAssetFile(opts.gameId, file)).catch(() => undefined);
+  await fs.writeFile(path.join(folder, 'index.html'), opts.html);
+  await fs.writeFile(path.join(folder, 'job.json'), JSON.stringify({ instruction: opts.instruction, language: opts.language, minutes: Number(process.env.GAMEFORGE_EDIT_MINUTES || 12) }, null, 1));
+  const report = await runStudio('edit', folder);
+  if (!report.valid) throw new Error('The edit did not pass the playtest gate: ' + String(report.team?.gate || report.team?.error || 'unknown'));
+  const team = report.team || {};
+  return { html: validatePlayableHtml(await fs.readFile(path.join(folder, 'index.html'), 'utf8')), report: { minutes: team.minutes, toolCalls: team.toolCalls, playtests: team.playtests, imagesViewed: team.imagesViewed, final: String(team.final || '').slice(0, 2000) } };
+}
+
+export type StudioReport = { minutes: number; toolCalls: number; playtests: number; imagesViewed: number; revised: boolean; critique?: any; final?: string };
+
+export async function buildWithStudio(opts: { gameId: string; prompt: string; language: string; plan: any; assets: { id: string; type: string; file: string }[] }) {
+  const folder = path.join(dataRoot(), safeId(opts.gameId), 'studio', `origin-${Date.now()}`);
+  await fs.mkdir(path.join(folder, 'assets'), { recursive: true });
+  for (const asset of opts.assets) await fs.writeFile(path.join(folder, 'assets', asset.file), await readAssetFile(opts.gameId, asset.file));
+  const minutes = Number(process.env.GAMEFORGE_STUDIO_MINUTES || 30);
+  await fs.writeFile(path.join(folder, 'job.json'), JSON.stringify({ prompt: opts.prompt, language: opts.language, plan: opts.plan, assets: opts.assets, minutes }, null, 1));
+  const report = await runStudio('origin', folder);
   if (!report.valid) throw new Error('Studio did not deliver a playable game: ' + String(report.team?.gate || report.team?.error || 'unknown'));
   const html = validatePlayableHtml(await fs.readFile(path.join(folder, 'index.html'), 'utf8'));
   const team = report.team || {}, revision = report.revision || {};

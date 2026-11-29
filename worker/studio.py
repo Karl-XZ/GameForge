@@ -12,6 +12,7 @@ controller's isolated runtime for scoring; a team's own playtests use the same l
 
 CLI (used by the web app for the original game):
     python studio.py origin <workdir>     # reads <workdir>/job.json, prints a JSON result
+    python studio.py edit <workdir>       # applies job.json's instruction to <workdir>/index.html in place
 """
 import json
 import os
@@ -240,6 +241,24 @@ def origin(workdir):
     return report
 
 
+def edit_task(job):
+    language = 'Simplified Chinese' if job.get('language', 'zh') == 'zh' else 'English'
+    return ('You are the developer of the game in ./index.html. The player asked for this change:\n\n' + str(job.get('instruction', '')) +
+            '\n\nRead the code, find where this behaviour lives and make the change so the player can feel it, without '
+            'rewriting unrelated parts. ' + CONTRACT + '\nRun `' + playtest_command() + '` to play it headlessly and open the '
+            'screenshots it reports with read_image; it must report RUNS. Finish with a short report in ' + language +
+            ' of what you changed (which values or code, before -> after).')
+
+
+def edit(workdir):
+    """Apply one natural-language change to an existing game in place (large games are not rewritten wholesale)."""
+    folder = Path(workdir).resolve()
+    job = json.loads((folder / 'job.json').read_text(encoding='utf-8'))
+    result = build_with_fixup(folder, edit_task(job), folder / '.studio' / 'edit.jsonl', int(job.get('minutes', 12)))
+    clean_workspace(folder)
+    return {'valid': result['valid'], 'team': result}
+
+
 def critique_draft(folder, job):
     """One critic call on the draft's own playtest screenshots (same standard as evolution)."""
     from standard import RUBRIC, CRITIC_SHAPE
@@ -290,7 +309,7 @@ def _stop(signum, frame):
 if __name__ == '__main__':
     signal.signal(signal.SIGTERM, _stop)
     sys.path.insert(0, str(HERE))
-    if len(sys.argv) != 3 or sys.argv[1] != 'origin':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('origin', 'edit'):
         print(__doc__)
         sys.exit(2)
-    print(json.dumps(origin(sys.argv[2]), ensure_ascii=False))
+    print(json.dumps((origin if sys.argv[1] == 'origin' else edit)(sys.argv[2]), ensure_ascii=False))

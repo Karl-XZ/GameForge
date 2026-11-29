@@ -707,7 +707,7 @@ export default function Home() {
   const L = (a: string, b: string) => (zhUI ? a : b);
   const NAV = [["forge", "工坊", "Forge"], ["galaxy", "谱系", "Lineage"], ["specimen", "标本", "Specimen"], ["cabinet", "标本柜", "Cabinet"], ["observatory", "观察台", "Society"], ["method", "方法", "Method"]] as const;
   const PIPE = [
-    [L('制作', 'Make'), L('从七类基因中选一个方向，只做少量精确编辑，并通过语法校验', 'One of seven genes, a few exact edits, a syntax check')],
+    [L('制作', 'Make'), L('多个 dsh 制作组 fork 亲本，按真实评价自由修改，自测通过才提交', 'Several dsh studios fork the parent, change it freely from real reviews and playtest before submitting')],
     [L('试玩', 'Play'), L('萌新、速通、探索三种 AI 玩家在沙箱里真实按键', 'Newbie, speedrunner and explorer press real keys in a sandbox')],
     [L('评审', 'Review'), L('与上一代做两次盲评，第二次对调 A、B 顺序', 'Two blind reviews against the parent, order swapped')],
     [L('社会', 'Society'), L('40 位模拟玩家发帖、打分、弃坑，口碑扩散 7 天', '40 simulated players post, rate, quit; seven days of word of mouth')],
