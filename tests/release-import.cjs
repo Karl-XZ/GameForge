@@ -1,0 +1,25 @@
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
+const {importRelease}=require('../scripts/import-evolution.cjs');const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
+async function fixture(){const tmp=await fs.mkdtemp(path.join(os.tmpdir(),'gf-release-')),root=path.join(tmp,'data'),source=path.join(tmp,'bundle');await fs.mkdir(path.join(root,'game'),{recursive:true});await fs.mkdir(path.join(source,'blobs'),{recursive:true});const record=JSON.stringify({id:'game',status:'ready',gameHtml:'original'});await fs.writeFile(path.join(root,'game','record.json'),record);const data=Buffer.from('{"status":"completed"}'),sha=digest(data);await fs.writeFile(path.join(source,'blobs',sha),data);const manifest={schema:1,gameId:'game',runId:'run',bundleId:'a'.repeat(64),versions:['b'.repeat(32)],directories:['runs/run/baseline/assets'],files:[{path:'runs/run/state.json',sha256:sha,bytes:data.length}]};await fs.writeFile(path.join(source,'manifest.json'),JSON.stringify(manifest));return{tmp,root,source,record,manifest,sha};}
+test('restores once, preserves the current game and empty asset folders, repairs a missing file',async()=>{const f=await fixture();assert.equal((await importRelease(f.root,f.source)).written,1);assert.equal(await fs.readFile(path.join(f.root,'game','record.json'),'utf8'),f.record);assert((await fs.stat(path.join(f.root,'game','runs/run/baseline/assets'))).isDirectory());assert.equal((await importRelease(f.root,f.source)).written,0);await fs.unlink(path.join(f.root,'game','runs/run/state.json'));assert.equal((await importRelease(f.root,f.source)).written,1);});
+test('corrupt blobs are rejected before importing any history',async()=>{const f=await fixture();await fs.writeFile(path.join(f.source,'blobs',f.sha),'corrupt');await assert.rejects(()=>importRelease(f.root,f.source),/integrity/);await assert.rejects(()=>fs.stat(path.join(f.root,'game','runs')));assert.equal(await fs.readFile(path.join(f.root,'game','record.json'),'utf8'),f.record);});
+test('path traversal and current-record replacement are rejected',async()=>{for(const invalid of ['../record.json','record.json','runs/another/state.json','runs/run/../../record.json','versions/not-allowed/version.json']){const f=await fixture();f.manifest.files[0].path=invalid;await fs.writeFile(path.join(f.source,'manifest.json'),JSON.stringify(f.manifest));await assert.rejects(()=>importRelease(f.root,f.source));assert.equal(await fs.readFile(path.join(f.root,'game','record.json'),'utf8'),f.record);}});
+test('existing changed run data is preserved',async()=>{const f=await fixture();const target=path.join(f.root,'game','runs/run');await fs.mkdir(target,{recursive:true});await fs.writeFile(path.join(target,'state.json'),'newer data');await assert.rejects(()=>importRelease(f.root,f.source),/preserving/);assert.equal(await fs.readFile(path.join(target,'state.json'),'utf8'),'newer data');});
+
+test('the completed run is not published if an artifact write fails',async()=>{
+ const f=await fixture(),bytes=Buffer.from('artifact'),sha=digest(bytes);await fs.writeFile(path.join(f.source,'blobs',sha),bytes);
+ f.manifest.files.push({path:'runs/run/other.txt',sha256:sha,bytes:bytes.length});await fs.writeFile(path.join(f.source,'manifest.json'),JSON.stringify(f.manifest));
+ const rename=fs.rename;fs.rename=async(from,to)=>{if(to.endsWith('other.txt'))throw Error('simulated artifact write failure');return rename(from,to);};
+ try{await assert.rejects(()=>importRelease(f.root,f.source),/write failure/);await assert.rejects(()=>fs.stat(path.join(f.root,'game','runs/run/state.json')),/ENOENT/);}finally{fs.rename=rename;}
+});
+
+test('equivalent frozen versions keep their existing labels and timestamps without weakening content checks',async()=>{
+ const f=await fixture(),record={id:'game',gameHtml:'same original'},assets={},id=digest(JSON.stringify({content:record,assets})).slice(0,32);
+ const incoming={id,gameId:'game',label:'local snapshot',createdAt:'today',record:{...record,selectedVersion:id,revision:3,updatedAt:'today'},assets};
+ const existing={...incoming,label:'original cloud snapshot',createdAt:'yesterday',record:{...incoming.record,revision:1,updatedAt:'yesterday'}};
+ const bytes=Buffer.from(JSON.stringify(incoming)),sha=digest(bytes),target=path.join(f.root,'game','versions',id,'version.json');
+ await fs.mkdir(path.dirname(target),{recursive:true});await fs.writeFile(target,JSON.stringify(existing));await fs.writeFile(path.join(f.source,'blobs',sha),bytes);
+ f.manifest.versions=[id];f.manifest.files.push({path:'versions/'+id+'/version.json',sha256:sha,bytes:bytes.length});await fs.writeFile(path.join(f.source,'manifest.json'),JSON.stringify(f.manifest));
+ await importRelease(f.root,f.source);assert.equal(JSON.parse(await fs.readFile(target)).label,existing.label);
+ existing.record.gameHtml='tampered';await fs.writeFile(target,JSON.stringify(existing));await assert.rejects(()=>importRelease(f.root,f.source),/preserving/);
+});

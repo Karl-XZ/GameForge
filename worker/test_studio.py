@@ -1,4 +1,4 @@
-"""Regression coverage, run with: python -m unittest discover -s evidence -v."""
+"""Linux worker regressions: python -m unittest discover -s worker -p 'test_*.py'."""
 import ast
 import difflib
 import importlib.util
