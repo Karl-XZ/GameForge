@@ -78,11 +78,12 @@ export function DarwinHub({gameId, games, onPickGame, locale, tab, setTab, onApp
   gameId: string | null; games: GameLite[]; onPickGame: (id: string) => void; locale: string; tab: HubTab; setTab: (t: HubTab) => void; onApplied: () => void; gameTitle: string;
 }) {
   const zh = locale === 'zh'; const L = (a: string, b: string) => (zh ? a : b);
-  const {data, reload, active} = useEvolution(gameId);
+  const {data, error, reload, active} = useEvolution(gameId);
   const [runId, setRunId] = useState<string | null>(null);
   const [sid, setSid] = useState<string | null>(null);
   const runs = useMemo(() => data?.runs || [], [data]);
   const run = runs.find(r => r.id === runId) || runs[0];
+  const appliedRun = runs.find(r => r.currentSpeciesId);
   useEffect(() => { setRunId(null); setSid(null); }, [gameId]);
   const side = games.filter(g => g.mode === 'side-scroller');
   const current = side.find(g => g.id === gameId);
@@ -130,19 +131,29 @@ export function DarwinHub({gameId, games, onPickGame, locale, tab, setTab, onApp
           </select>
         </label>
         {runs.length > 0 && <label className="block font-cond text-[13px] font-bold uppercase tracking-[0.08em] text-snow">{L('进化记录', 'Run')}
-          <select aria-label="run" className="field mt-1.5 block w-64 py-2 font-mono text-[12px] normal-case tracking-normal shadow-hard" value={run?.id} onChange={e => setRunId(e.target.value)}>
-            {runs.map(r => <option key={r.id} value={r.id}>{r.id.slice(0, 8)} · {r.status} · {(r.evolution?.species || []).length} {L('物种', 'species')}</option>)}
+          <select aria-label="run" className="field mt-1.5 block w-64 py-2 font-mono text-[12px] normal-case tracking-normal shadow-hard" value={run?.id} onChange={e => {setRunId(e.target.value);setSid(null);}}>
+            {appliedRun && <optgroup label={L('当前已选用的游戏', 'Applied game')}><option value={appliedRun.id}>{L('当前游戏', 'Current game')} · {appliedRun.evolution?.generation || 0}{L('代', ' gen')} · {appliedRun.evolution?.species.length || 0}{L('个版本', ' versions')}</option></optgroup>}
+            <optgroup label={L('其他历史记录', 'Other history')}>
+              {runs.filter(r=>r!==appliedRun).map(r => <option key={r.id} value={r.id}>{({completed:L('已完成','Completed'),failed:L('失败','Failed'),running:L('进行中','Running'),queued:L('排队中','Queued'),stopped:L('已停止','Stopped')} as Record<string,string>)[r.status] || r.status} · {r.evolution?.generation || 0}{L('代',' gen')} · {r.evolution?.species.length || 0}{L('个版本',' versions')} · {new Date(r.createdAt).toLocaleString(zh?'zh-CN':'en-US')}</option>)}
+            </optgroup>
           </select>
         </label>}
       </div>
     </div>
 
+    {!data ? <div className="plate mx-auto mt-6 max-w-xl space-y-4 py-14 text-center" role={error ? 'alert' : 'status'} aria-live="polite" aria-busy={!error}>
+      <p className="heavy text-[22px]">{error ? L('进化记录加载失败', 'Could not load evolution records') : L('正在加载进化记录', 'Loading evolution records')}</p>
+      <p className="text-[14px] text-ink2">{error ? L('暂时无法获取记录，请重试。', 'Records are temporarily unavailable. Please retry.') : L('正在读取这个游戏的谱系、标本与评价，请稍候。', 'Reading this game’s lineage, specimens and reviews. Please wait.')}</p>
+      {error && <button className="btn-line" onClick={()=>reload()}>{L('重新加载', 'Retry')}</button>}
+    </div> : <>
+    {error && <div role="status" className="plate mb-4 p-3 text-[14px]">{L('更新暂时失败，已保留上次加载的记录。', 'Refresh failed temporarily. Previously loaded records are retained.')} <button className="link" onClick={()=>reload()}>{L('重试','Retry')}</button></div>}
+    {appliedRun && run?.id!==appliedRun.id && <div className="plate mb-4 flex items-center justify-between gap-4 p-3 text-[14px]"><span>{L('正在查看历史进化记录', 'Viewing a historical run')}</span><button className="btn-line" onClick={()=>{setRunId(appliedRun.id);setSid(null);}}>{L('返回当前游戏版本', 'Return to current game')}</button></div>}
     {tab === 'galaxy' && <div className="fade-up relative h-[calc(100vh-250px)] min-h-[660px] overflow-hidden border-[3px] border-jet bg-jet shadow-hard-lg">
       <div className="halftone-red pointer-events-none absolute inset-0 [mask-image:radial-gradient(ellipse_at_58%_48%,black_0%,transparent_62%)]" />
       <div className="pointer-events-none absolute -right-24 top-0 h-full w-[38%] -skew-x-[16deg] bg-snow/[0.035]" />
       <div className="pointer-events-none absolute -bottom-16 -left-12 h-36 w-[30%] -rotate-[10deg] bg-pop/85" />
       {species.length > 0
-        ? <Galaxy offsetLeft={352} species={species} champion={run?.evolution?.champion} focus={run?.focus} onOpen={open} locale={locale} live={active} generation={run?.evolution?.generation} likes={data?.likes} />
+        ? <Galaxy key={`${gameId}:${run?.id}`} offsetLeft={352} species={species} champion={run?.evolution?.champion} focus={run?.focus} onOpen={open} locale={locale} live={active} generation={run?.evolution?.generation} likes={data?.likes} />
         : <div className="relative flex h-full items-center justify-center pl-0 lg:pl-[352px]"><div className="text-center text-snow">
             <svg width="140" height="140" viewBox="0 0 140 140" className="spin-slow mx-auto" aria-hidden><path d="M70 6l12 34 36-8-24 28 30 20-36 4 4 36-22-28-22 28 4-36-36-4 30-20-24-28 36 8z" fill="#E8132E" stroke="#FFFFFF" strokeWidth="3" strokeLinejoin="round" /><circle cx="70" cy="72" r="12" fill="#FFFFFF" stroke="#0B0B0D" strokeWidth="3" /></svg>
             <p className="heavy slant mt-6 text-[30px]">{L('第 0 代，等待繁衍', 'Generation 0 awaits')}</p>
@@ -162,12 +173,13 @@ export function DarwinHub({gameId, games, onPickGame, locale, tab, setTab, onApp
     {tab !== 'galaxy' && !run && <div className="plate mx-auto mt-6 max-w-xl py-14 text-center text-[15px] text-ink2">{L('还没有进化记录。', 'No evolution yet.')} <button className="link text-jet" onClick={() => setTab('galaxy')}>{L('去谱系页开始一次进化', 'Start one from the lineage')}</button></div>}
     <div className="pt-2">
     {tab === 'specimen' && run && (() => {
-      const target = sid && species.find(s => s.id === sid) ? sid : run.evolution?.champion || species[0]?.id;
+      const target = sid && species.find(s => s.id === sid) ? sid : run.currentSpeciesId || run.evolution?.champion || species[0]?.id;
       return target ? <Specimen run={run} sid={target} gameId={gameId} locale={locale} likes={data?.likes || {}} onLike={reload} onApply={applyVersion} onOpen={open} onClose={() => setTab('galaxy')} onObserve={() => setTab('observatory')} /> : null;
     })()}
     {tab === 'cabinet' && run && <Cabinet run={run} gameId={gameId} locale={locale} onOpen={open} />}
     {tab === 'observatory' && run && data && <Observatory run={run} gameId={gameId} locale={locale} people={data.personas.people} archetypes={data.personas.archetypes} sid={sid} onSelect={setSid} onOpen={open} />}
     {tab === 'method' && <Method runs={run ? [run, ...runs.filter(r => r !== run)] : runs} likes={data?.likes || {}} locale={locale} />}
     </div>
+    </>}
   </div>;
 }

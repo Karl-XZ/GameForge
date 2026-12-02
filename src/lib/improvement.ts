@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { dataRoot, safeId } from './store';
+import { dataRoot, safeId, loadGameRecord } from './store';
 import { atomicJson, digest, loadVersion, readVersionAsset, snapshotGame, versionDir, type GameVersion } from './versions';
 import { buildSideScrollerHtml } from './export';
 import { withGameLock } from './lock';
@@ -73,7 +73,21 @@ export async function listRuns(gameId:string) {
   const directory=path.join(dataRoot(),safeId(gameId),'runs');
   const entries=await fs.readdir(directory,{withFileTypes:true}).catch(()=>[]);
   const runs=await Promise.all(entries.filter(e=>e.isDirectory()).map(e=>readRunJson(path.join(directory,e.name,'state.json')).catch(()=>null)));
-  return (await Promise.all(runs.filter(Boolean).map(reconcileRun))).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
+  const ordered=(await Promise.all(runs.filter(Boolean).map(reconcileRun))).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
+  const record=await loadGameRecord(gameId);
+  if(!record?.gameHtml) return ordered;
+  const hash=digest(record.gameHtml);
+  // A later smoke run can reuse the applied game as its root; prefer the changed offspring that produced it.
+  const matches=ordered.flatMap(run=>(run.evolution?.species||[])
+    .filter((s:any)=>s.status==='alive' && s.sourceHash===hash)
+    .map((species:any)=>({run,species,changed:!species.root && species.gen>0 && species.diffLines>0})));
+  matches.sort((a,b)=>Number(b.changed)-Number(a.changed)
+    || (b.run.evolution.generation||0)-(a.run.evolution.generation||0)
+    || b.run.evolution.species.length-a.run.evolution.species.length
+    || b.run.createdAt.localeCompare(a.run.createdAt));
+  const selected=matches[0];
+  if(!selected) return ordered;
+  return [{...selected.run,currentSpeciesId:selected.species.id},...ordered.filter(run=>run.id!==selected.run.id)];
 }
 
 async function reconcileRun(state:any) {

@@ -35,7 +35,7 @@ export type Critic = {scores: Record<string, number>; C: number; caps: string[];
 export const AREA: Record<string, [string, string]> = {novelty: ['新意', 'Novelty'], visual: ['画面', 'Visual'], feel: ['手感', 'Feel'], feedback: ['反馈', 'Feedback'], clarity: ['清晰', 'Clarity'], depth: ['深度', 'Depth'], stability: ['稳定', 'Stability']};
 export type Post = {persona: string; name: string; arch: string; archLabel: string; tried: boolean; rating: number; stay: boolean; quit_reason: string | null; text: string; day: number};
 export type Run = {
-  id: string; gameId: string; status: string; phase: string; createdAt: string; kind: string; error?: string | null; focus?: string; round?: number;
+  id: string; gameId: string; status: string; phase: string; createdAt: string; kind: string; error?: string | null; focus?: string; round?: number; currentSpeciesId?: string;
   budgets: Record<string, number>; calls: any[]; versions: Record<string, string>; evidence: string[]; outcome?: string; retainedSpecies?: string;
   runtime?: Record<string, string>; goal: string; model: string;
   evolution?: {generation: number; generations: number; children: number; species: Species[]; archive: Record<string, string>; champion: string | null; weights: Record<string, number>};
@@ -53,17 +53,19 @@ export async function api(url: string, body?: unknown) {
 
 export function useEvolution(gameId: string | null) {
   const [snapshot, setSnapshot] = useState<{gameId: string; data: EvolutionData} | null>(null);
-  const [error, setError] = useState('');
+  const [failure, setFailure] = useState<{gameId:string;message:string}|null>(null);
   const timer = useRef<any>(null);
   const selectedGame = useRef(gameId);
   const request = useRef(0);
   const pending = useRef<{gameId:string;sequence:number}|null>(null);
   selectedGame.current = gameId;
   const data = snapshot?.gameId === gameId ? snapshot.data : null;
+  const error = failure?.gameId === gameId ? failure.message : '';
   const load = useCallback(async (automatic=false) => {
     if(automatic && pending.current?.gameId===gameId) return;
     const sequence = ++request.current;
     if (!gameId) return;
+    if(!automatic) setFailure(null);
     pending.current={gameId,sequence};
     const current = () => sequence === request.current && selectedGame.current === gameId;
     try {
@@ -72,15 +74,15 @@ export function useEvolution(gameId: string | null) {
       setSnapshot(previous => {
         // A transient missing state file is not a deletion or a terminal status.
         const missing = previous?.gameId === gameId ? previous.data.runs.filter(r => !d.runs.some(next => next.id === r.id)) : [];
-        return {gameId, data: {...d, runs: [...d.runs, ...missing].sort((a, b) => b.createdAt.localeCompare(a.createdAt))}};
+        return {gameId, data: {...d, runs: [...d.runs, ...missing]}};
       });
-      setError('');
+      setFailure(null);
     }
-    catch (e) { if (current()) setError(String(e)); }
+    catch (e) { if (current()) setFailure({gameId,message:String(e)}); }
     finally {if(pending.current?.sequence===sequence) pending.current=null;}
   }, [gameId]);
   useEffect(() => {
-    setSnapshot(null); setError(''); load();
+    setSnapshot(null); setFailure(null); load();
     return () => { request.current++; };
   }, [load]);
   const active = !!data?.runs.some(r => ACTIVE.includes(r.status));

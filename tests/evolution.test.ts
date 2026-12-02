@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {createGameRecord,saveGameRecord} from '../src/lib/store';
 import {snapshotGame,digest} from '../src/lib/versions';
-import {createRun,runDir,getRun} from '../src/lib/improvement';
+import {createRun,runDir,getRun,listRuns} from '../src/lib/improvement';
 import {gameEvolution,likeSpecies,speciesFile,overview,personas} from '../src/lib/evolution';
 
 async function fixture() {
@@ -16,6 +16,35 @@ async function fixture() {
   return {root,game,base};
 }
 const cleanup=async(root:string)=>{await fs.rm(root,{recursive:true,force:true});delete process.env.GAMEFORGE_DATA_DIR;delete process.env.GAMEFORGE_DISABLE_WORKER;delete process.env.DEEPSEEK_API_KEY;};
+
+test('the applied offspring selects its full lineage ahead of newer short runs rooted in the same game',async()=>{
+  const {root,game}=await fixture();
+  try{
+    const applied='<html>applied generation three</html>';
+    await saveGameRecord(game.id,{gameHtml:applied});
+    const full={id:'full',gameId:game.id,kind:'evolve',status:'completed',createdAt:'2026-12-01T00:00:00Z',evolution:{generation:3,species:[
+      {id:'s0',gen:0,root:true,status:'alive',sourceHash:digest('original')},
+      {id:'g3c0',gen:3,status:'alive',diffLines:100,sourceHash:digest(applied)}
+    ]}};
+    const smoke={...full,id:'newer-smoke',createdAt:'2026-12-02T00:00:00Z',evolution:{generation:1,species:[
+      {id:'s0',gen:0,root:true,status:'alive',sourceHash:digest(applied)},
+      {id:'g1c0',gen:1,status:'alive',diffLines:0,sourceHash:digest(applied)}
+    ]}};
+    for(const run of [full,smoke]){
+      await fs.mkdir(runDir(game.id,run.id),{recursive:true});
+      await fs.writeFile(path.join(runDir(game.id,run.id),'state.json'),JSON.stringify(run));
+    }
+    const runs=await listRuns(game.id);
+    assert.equal(runs[0].id,'full');
+    assert.equal(runs[0].currentSpeciesId,'g3c0');
+    assert.equal(runs[1].currentSpeciesId,undefined);
+    assert.equal(JSON.parse(await fs.readFile(path.join(runDir(game.id,'full'),'state.json'),'utf8')).currentSpeciesId,undefined,'Presentation metadata must not change saved evidence');
+    await saveGameRecord(game.id,{gameHtml:'<html>manual edit</html>'});
+    const edited=await listRuns(game.id);
+    assert.equal(edited[0].id,'newer-smoke');
+    assert(edited.every(r=>!r.currentSpeciesId),'Unmatched manual edits must not be claimed as an applied species');
+  }finally{await cleanup(root);}
+});
 
 test('completed-run polling avoids version imports and selecting one candidate verifies its own evidence',async()=>{
   const {root,game}=await fixture();

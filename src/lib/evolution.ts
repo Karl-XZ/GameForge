@@ -40,7 +40,7 @@ export async function gameEvolution(gameId:string) {
     try {
       const full=await getRun(gameId,run.id,false);
       for(const species of full.evolution?.species||[]) species.frames=await speciesFrames(gameId,run.id,species.evidence);
-      detailed.push(full);
+      detailed.push({...full,currentSpeciesId:run.currentSpeciesId});
     }
     catch(e){detailed.push({...run,integrityError:String(e)});}
   }
