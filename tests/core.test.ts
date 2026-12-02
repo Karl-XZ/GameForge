@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import JSZip from 'jszip';
 import { parseModel, cleanJson, redact } from '../src/lib/providers';
-import { createGameRecord, saveGameRecord, saveAssetFile } from '../src/lib/store';
+import { createGameRecord, saveGameRecord, saveAssetFile, loadGameRecord } from '../src/lib/store';
 import { snapshotGame, loadVersion, selectVersion, listVersions } from '../src/lib/versions';
 import { buildZipBuffer, buildSideScrollerHtml } from '../src/lib/export';
 
@@ -55,4 +55,22 @@ test('versions freeze overwritten assets and reject stale selection or traversal
   await assert.rejects(() => selectVersion(game.id, first.id, first.id), /changed|conflict/i);
   await assert.rejects(() => loadVersion('../outside', first.id));
   assert.ok((await listVersions(game.id)).length >= 2);
+});
+
+test('selecting a new game with unchanged assets does not snapshot the project once per asset',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'gf-select-assets-'));process.env.GAMEFORGE_DATA_DIR=root;
+  try{
+    const game=await createGameRecord({mode:'side-scroller',prompt:'fixture',language:'zh',textModel:'qwen/test',imageModel:'none'});
+    const assets:Record<string,string>={};
+    for(let i=0;i<4;i++){assets['sprite'+i]='sprite'+i+'.png';await saveAssetFile(game.id,assets['sprite'+i],Buffer.from('image'+i));}
+    await saveGameRecord(game.id,{gameHtml:'<html>original</html>',images:{assets},status:'ready'});
+    const original=await snapshotGame(game.id);
+    await saveGameRecord(game.id,{gameHtml:'<html>evolved</html>'});const evolved=await snapshotGame(game.id);
+    const before=(await loadGameRecord(game.id))!.revision!;
+    await selectVersion(game.id,original.id,evolved.id);
+    const restored=(await loadGameRecord(game.id))!;
+    assert.equal(restored.gameHtml,'<html>original</html>');
+    assert((restored.revision!-before)<=3,'Unchanged assets must not trigger repeated full-project snapshots');
+    assert.equal((await snapshotGame(game.id)).id,original.id);
+  }finally{await fs.rm(root,{recursive:true,force:true});delete process.env.GAMEFORGE_DATA_DIR;}
 });

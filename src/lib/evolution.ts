@@ -1,3 +1,4 @@
+import {readRunJson} from './run-json';
 import {promises as fs} from 'node:fs';
 import path from 'node:path';
 import {dataRoot, safeId, listGames, safeFile} from './store';
@@ -37,7 +38,7 @@ export async function gameEvolution(gameId:string) {
   const detailed=[];
   for(const run of runs) {
     try {
-      const full=await getRun(gameId,run.id);
+      const full=await getRun(gameId,run.id,false);
       for(const species of full.evolution?.species||[]) species.frames=await speciesFrames(gameId,run.id,species.evidence);
       detailed.push(full);
     }
@@ -49,7 +50,7 @@ export async function gameEvolution(gameId:string) {
 export async function likeSpecies(gameId:string,runId:string,sid:string) {
   safeId(runId);safeId(sid);
   return withGameLock(gameId,async()=>{
-    const state=JSON.parse(await fs.readFile(path.join(runDir(gameId,runId),'state.json'),'utf8'));
+    const state=await readRunJson(path.join(runDir(gameId,runId),'state.json'));
     if(!(state.evolution?.species||[]).some((s:any)=>s.id===sid && s.status==='alive')) throw new Error('Unknown species');
     const likes=await readLikes(gameId);const key=`${runId}:${sid}`;likes[key]=(likes[key]||0)+1;
     await atomicJson(likesFile(gameId),likes);return {ok:true,likes:likes[key]};
@@ -61,7 +62,7 @@ export async function overview() {
   const games=await listGames();let species=0,alive=0,calls=0,runs=0,likes=0,generations=0;
   for(const game of games) {
     for(const run of await listRuns(game.id)) {
-      const budget=await fs.readFile(path.join(runDir(game.id,run.id),'budget.json'),'utf8').then(JSON.parse).catch(()=>null);
+      const budget=await readRunJson(path.join(runDir(game.id,run.id),'budget.json')).catch(()=>null);
       calls+=budget?.calls?.length||0;
       if(run.kind!=='evolve') continue;
       runs++;const list=run.evolution?.species||[];species+=list.length;alive+=list.filter((s:any)=>s.status==='alive').length;
@@ -75,7 +76,7 @@ export async function overview() {
 export async function interview(gameId:string,runId:string,body:any) {
   const sid=safeId(String(body.species||''));const personaId=String(body.persona||'');
   const question=String(body.question||'').trim().slice(0,300);if(!question) throw new Error('Question is empty');
-  const state=JSON.parse(await fs.readFile(path.join(runDir(gameId,runId),'state.json'),'utf8'));
+  const state=await readRunJson(path.join(runDir(gameId,runId),'state.json'));
   const species=(state.evolution?.species||[]).find((s:any)=>s.id===sid);if(!species) throw new Error('Unknown species');
   const person=(await personas()).people.find(p=>p.id===personaId);if(!person) throw new Error('Unknown persona');
   const post=(species.society?.posts||[]).find((p:any)=>p.persona===person.id||p.arch===person.arch);
@@ -99,15 +100,23 @@ Return only your answer text.`;
 export async function speciesFile(gameId:string,runId:string,sid:string,file:string[]) {
   safeId(sid);
   const directory=runDir(gameId,runId);
-  const state=JSON.parse(await fs.readFile(path.join(directory,'state.json'),'utf8'));
+  const state=await readRunJson(path.join(directory,'state.json'));
   const species=(state.evolution?.species||[]).find((s:any)=>s.id===sid);
-  if(!species?.source || !species.sourceHash) throw new Error('Species not playable');
+  if(!species?.source) throw new Error('Species not playable');
+  let sourceHash=species.sourceHash;
+  // The baseline exists before its first playtest has produced a species hash.
+  if(!sourceHash && sid==='s0' && species.source==='baseline') {
+    const input=JSON.parse(await fs.readFile(path.join(directory,'input.json'),'utf8'));
+    if(input.baseVersion!==state.baseVersion || !/^[a-f0-9]{64}$/.test(input.baseHash||'')) throw new Error('Baseline integrity failure');
+    sourceHash=input.baseHash;
+  }
+  if(!sourceHash) throw new Error('Species not playable');
   const parts=String(species.source).split('/');
   const folder=parts[0]==='baseline'&&parts.length===1?path.join(directory,'baseline'):parts.length===2&&parts[0]==='species'?path.join(directory,'species',safeId(parts[1])):null;
   if(!folder) throw new Error('Invalid species source');
   if(file.join('/')==='index.html') {
     const html=await fs.readFile(path.join(folder,'index.html'),'utf8');
-    if(digest(html)!==species.sourceHash) throw new Error('Species integrity failure');
+    if(digest(html)!==sourceHash) throw new Error('Species integrity failure');
     return {html};
   }
   if(file.length!==2||file[0]!=='assets') throw new Error('Not found');

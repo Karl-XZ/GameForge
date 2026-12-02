@@ -65,3 +65,6 @@ export async function DELETE(_: Request, { params }: { params: { id: string } })
   return NextResponse.json({ ok: true });
   });
 }
+
+// The Studio gateway accepts POST but rejects PATCH from browser clients.
+export const POST = PATCH;

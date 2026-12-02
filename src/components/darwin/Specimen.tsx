@@ -33,15 +33,25 @@ export function Specimen({run, sid, gameId, locale, likes, onLike, onApply, onOp
   const species = run.evolution?.species || []; const s = species.find(x => x.id === sid);
   const [view, setView] = useState<'play' | 'video' | 'frames'>('play');
   const [busy, setBusy] = useState(''); const [msg, setMsg] = useState('');
+  const [prepared,setPrepared]=useState<{key:string;version:string}|null>(null);
   if (!s) return null;
   const gene = geneOf(s.gene); const parent = species.find(x => x.id === s.parent);
   const kids = species.filter(x => x.parent === s.id);
   const lineage = lineageOf(species, s);
-  const version = run.versions?.[s.id];
+  const selectionKey=`${gameId}/${run.id}/${s.id}`;
+  const version = run.versions?.[s.id] || (prepared?.key===selectionKey ? prepared.version : undefined);
+  const canPrepare=s.status==='alive' && ['completed','stopped','failed'].includes(run.status);
+  const ensureVersion=async()=>{
+    if(version) return version;
+    const response=await api(`/api/improve/${gameId}/${run.id}?version=${encodeURIComponent(s.id)}`);
+    const selected=response.run?.versions?.[s.id];
+    if(!selected) throw Error('This version is not ready to select');
+    setPrepared({key:selectionKey,version:selected});return selected as string;
+  };
   const like = likes[`${run.id}:${s.id}`] || 0;
   const f = s.fitness;
   const champion = run.evolution?.champion === s.id;
-  const playable = !!s.sourceHash && s.status !== 'stillborn';
+  const playable = (s.id === 's0' && s.source === 'baseline') || (!!s.sourceHash && s.status !== 'stillborn');
   const video = s.play?.video ? `${s.evidence}/${s.play.video}` : null;
   const act = async (key: string, fn: () => Promise<void>) => { setBusy(key); setMsg(''); try { await fn(); } catch (e) { setMsg(String(e)); } finally { setBusy(''); } };
   const verdict = (r: {order: string; winner: string}) => {
@@ -76,7 +86,7 @@ export function Specimen({run, sid, gameId, locale, likes, onLike, onApply, onOp
               {view === 'frames' && <div className="grid h-full grid-cols-5 gap-1">{(s.frames || []).slice(0, 10).map(fr => (
                 // eslint-disable-next-line @next/next/no-img-element -- integrity-checked evidence frames
                 <img key={fr} alt="" className="h-full w-full object-cover" src={evidenceUrl(gameId, run.id, fr)} />))}</div>}
-              {!playable && <div className="halftone-white flex h-full items-center justify-center p-8 text-center font-mono text-[12px] leading-6 text-snow/70">{s.error || L('这个物种在制作阶段夭折，没有可玩的版本。', 'This species was stillborn; there is no playable build.')}</div>}
+              {!playable && view === 'play' && <div className="halftone-white flex h-full items-center justify-center p-8 text-center font-mono text-[12px] leading-6 text-snow/70">{s.error || run.error || (s.status === 'embryo' ? L('正在制作并校验可玩版本。', 'The playable build is being prepared and checked.') : L('这个版本尚未通过制作校验。', 'This build has not passed validation.'))}</div>}
             </div>
           </div>
           <figcaption className="mt-5 flex flex-wrap items-center justify-between gap-3">
@@ -88,6 +98,7 @@ export function Specimen({run, sid, gameId, locale, likes, onLike, onApply, onOp
             </span>
           </figcaption>
         </figure>
+        {run.status === 'failed' && run.error && <p role="alert" className="border-[3px] border-jet bg-snow p-4 text-[13px] leading-6 text-jet">{L('进化任务中断：', 'Evolution interrupted: ')}{run.error}{playable && <span className="block font-bold">{L('已生成的游戏仍可在上方直接试玩。', 'The existing game remains playable above.')}</span>}</p>}
 
         <section className="plate p-5">
           <H3 aside={<span className="font-mono text-[10px] text-snow/60">F = .35 {L('评审', 'critic')} + .15 {L('盲评', 'rev')} + .25 {L('社会', 'soc')} + .10 {L('进度', 'prog')} + .15 {L('新意', 'nov')}</span>}>{L('测量', 'Measurements')}</H3>
@@ -188,10 +199,10 @@ export function Specimen({run, sid, gameId, locale, likes, onLike, onApply, onOp
         </section>}
 
         <section className="flex flex-wrap items-center gap-4 pt-2">
-          {version && <button disabled={!!busy} onClick={() => act('apply', () => onApply(version))} className="btn-ink px-6 py-3.5 text-[17px]">{L('选用此版本', 'Apply this version')}</button>}
+          {(version || canPrepare) && <button disabled={!!busy} onClick={() => act('apply', async () => onApply(await ensureVersion()))} className="btn-ink px-6 py-3.5 text-[17px]">{L('选用此版本', 'Apply this version')}</button>}
           <button disabled={s.status !== 'alive' || !!busy} onClick={() => act('like', async () => { await api(`/api/evolve/${gameId}/${run.id}/like`, {species: s.id}); onLike(); })} className="btn-red px-6 py-3.5 text-[17px]">♥ {L('自然选择它', 'Select it')} <span className="font-display not-italic num">{like}</span></button>
-          {version && <a className="btn-line px-6 py-3.5 text-[17px]" href={`/api/export/${gameId}?version=${version}`}>{L('导出离线 ZIP', 'Offline ZIP')} ↓</a>}
-          {!version && s.status === 'alive' && <span className="bg-jet px-3 py-1.5 text-[12px] text-snow/80">{L('进化结束后可以选用和导出', 'Apply/export after the run finishes')}</span>}
+          {(version || canPrepare) && <button disabled={!!busy} className="btn-line px-6 py-3.5 text-[17px]" onClick={()=>act('export',async()=>{window.location.href=`/api/export/${gameId}?version=${await ensureVersion()}`;})}>{L('导出离线 ZIP', 'Offline ZIP')} ↓</button>}
+          {!version && !canPrepare && s.status === 'alive' && <span className="bg-jet px-3 py-1.5 text-[12px] text-snow/80">{L('进化结束后可以选用和导出', 'Apply/export after the run finishes')}</span>}
           {msg && <p className="w-full bg-volt px-3 py-2 text-[13px] font-semibold text-jet">{msg}</p>}
         </section>
       </div>

@@ -17,6 +17,37 @@ async function fixture() {
 }
 const cleanup=async(root:string)=>{await fs.rm(root,{recursive:true,force:true});delete process.env.GAMEFORGE_DATA_DIR;delete process.env.GAMEFORGE_DISABLE_WORKER;delete process.env.DEEPSEEK_API_KEY;};
 
+test('completed-run polling avoids version imports and selecting one candidate verifies its own evidence',async()=>{
+  const {root,game}=await fixture();
+  try{
+    const run=await createRun(game.id,{kind:'evolve',requestId:'summary-regression'});
+    const directory=runDir(game.id,run.id);
+    const original=await fs.readFile(path.join(directory,'baseline','index.html'),'utf8');
+    const child=original.replace('</html>','<!-- changed --></html>');
+    await fs.mkdir(path.join(directory,'species','g1c0'),{recursive:true});
+    await fs.writeFile(path.join(directory,'species','g1c0','index.html'),child);
+    for(const name of ['baseline','g1c0']){
+      const folder=path.join(directory,'evidence',name);await fs.mkdir(folder,{recursive:true});
+      await fs.writeFile(path.join(folder,'receipt.json'),'proof');
+      await fs.writeFile(path.join(folder,'manifest.json'),JSON.stringify({'receipt.json':digest('proof')}));
+    }
+    const state={...run,status:'completed',resultHtml:'baseline/index.html',baseline:{sourceHash:digest(original)},evolution:{species:[
+      {id:'s0',status:'alive',root:true,source:'baseline',sourceHash:digest(original)},
+      {id:'g1c0',status:'alive',source:'species/g1c0',evidence:'g1c0',sourceHash:digest(child)},
+      {id:'g1c1',status:'alive',source:'species/g1c1',evidence:'unavailable',sourceHash:'invalid'}
+    ]}};
+    await fs.writeFile(path.join(directory,'state.json'),JSON.stringify(state));
+    const brief=await getRun(game.id,run.id,false);
+    assert.deepEqual(Object.keys(brief.versions).sort(),['baseline','s0']);
+    const candidate=await getRun(game.id,run.id,'g1c0');assert(candidate.versions.g1c0);assert(!candidate.versions.g1c1);
+    await fs.writeFile(path.join(directory,'species','g1c0','index.html'),child+'tampered');
+    await assert.rejects(()=>getRun(game.id,run.id,'g1c0'),/source mismatch/);
+    await fs.writeFile(path.join(directory,'species','g1c0','index.html'),child);
+    await fs.writeFile(path.join(directory,'evidence','g1c0','receipt.json'),'tampered');
+    await assert.rejects(()=>getRun(game.id,run.id,'g1c0'),/integrity failure/);
+  }finally{await cleanup(root);}
+});
+
 test('evolution runs validate budgets and record generations, children, language and an independent judge',async()=>{
   const {root,game,base}=await fixture();
   try{
@@ -25,7 +56,8 @@ test('evolution runs validate budgets and record generations, children, language
     const run=await createRun(game.id,{kind:'evolve',requestId:'evo-1',baseVersion:base.id,budgets:{generations:2,children:3,calls:40}});
     const input=JSON.parse(await fs.readFile(path.join(runDir(game.id,run.id),'input.json'),'utf8'));
     assert.equal(input.kind,'evolve');assert.equal(input.budgets.generations,2);assert.equal(input.budgets.children,3);assert.equal(input.language,'zh');
-    assert.equal(input.reviewModel,'deepseek/deepseek-v4-pro');
+    // Screenshot reviews require the vision-capable Flash model.
+    assert.equal(input.reviewModel,'deepseek/deepseek-flash');
     assert.equal((await gameEvolution(game.id)).runs.length,1);
   }finally{await cleanup(root);}
 });

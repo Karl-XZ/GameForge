@@ -52,21 +52,43 @@ export async function api(url: string, body?: unknown) {
 }
 
 export function useEvolution(gameId: string | null) {
-  const [data, setData] = useState<EvolutionData | null>(null);
+  const [snapshot, setSnapshot] = useState<{gameId: string; data: EvolutionData} | null>(null);
   const [error, setError] = useState('');
   const timer = useRef<any>(null);
-  const load = useCallback(async () => {
-    if (!gameId) { setData(null); return; }
-    try { const d = await api(`/api/evolve/${gameId}`); setData(d); setError(''); }
-    catch (e) { setError(String(e)); }
+  const selectedGame = useRef(gameId);
+  const request = useRef(0);
+  const pending = useRef<{gameId:string;sequence:number}|null>(null);
+  selectedGame.current = gameId;
+  const data = snapshot?.gameId === gameId ? snapshot.data : null;
+  const load = useCallback(async (automatic=false) => {
+    if(automatic && pending.current?.gameId===gameId) return;
+    const sequence = ++request.current;
+    if (!gameId) return;
+    pending.current={gameId,sequence};
+    const current = () => sequence === request.current && selectedGame.current === gameId;
+    try {
+      const d: EvolutionData = await api(`/api/evolve/${gameId}`);
+      if (!current()) return;
+      setSnapshot(previous => {
+        // A transient missing state file is not a deletion or a terminal status.
+        const missing = previous?.gameId === gameId ? previous.data.runs.filter(r => !d.runs.some(next => next.id === r.id)) : [];
+        return {gameId, data: {...d, runs: [...d.runs, ...missing].sort((a, b) => b.createdAt.localeCompare(a.createdAt))}};
+      });
+      setError('');
+    }
+    catch (e) { if (current()) setError(String(e)); }
+    finally {if(pending.current?.sequence===sequence) pending.current=null;}
   }, [gameId]);
-  useEffect(() => { setData(null); load(); }, [load]);
+  useEffect(() => {
+    setSnapshot(null); setError(''); load();
+    return () => { request.current++; };
+  }, [load]);
   const active = !!data?.runs.some(r => ACTIVE.includes(r.status));
   useEffect(() => {
     clearInterval(timer.current);
-    if (active) timer.current = setInterval(load, 2500);
+    if (gameId) timer.current = setInterval(()=>load(true), 2500);
     return () => clearInterval(timer.current);
-  }, [active, load]);
+  }, [gameId, load]);
   return {data, error, reload: load, active};
 }
 

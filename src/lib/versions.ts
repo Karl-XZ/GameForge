@@ -97,7 +97,11 @@ async function selectUnlocked(gameId: string, versionId: string, expectedVersion
   const {id, mode, createdAt, updatedAt, revision, ...patch} = selected.record;
   // Restore the selected assets as well, so later manual regeneration starts from it.
   const {saveAssetFile} = await import('./store');
-  for (const file of Object.keys(selected.assets)) await saveAssetFile(gameId, file, await readVersionAsset(selected, file));
+  for (const file of Object.keys(selected.assets)) {
+    // Both versions were verified above; unchanged images need no write or before-edit snapshot.
+    if (current.assets[file] === selected.assets[file]) continue;
+    await saveAssetFile(gameId, file, await readVersionAsset(selected, file));
+  }
   const clear = Object.fromEntries(Object.keys(current.record).map(key=>[key,undefined]));
   await saveGameRecord(gameId, {...clear,...patch, selectedVersion: versionId});
   return selected;

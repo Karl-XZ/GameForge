@@ -705,7 +705,7 @@ class Evolution(Run):
         def work(species, folder, task):
             log = self.root / 'teams' / f'{species["id"]}.jsonl'
             result = studio.resumable(folder, log) or studio.build_with_fixup(folder, task, log, self.team_minutes, stop)
-            late = studio.ensure_submission(folder, log, result.get('session'), stop)
+            late = studio.ensure_submission(folder, log, result.get('session'), stop) if result.get('valid') else None
             if late:
                 result['lateSubmission'] = {k: late.get(k) for k in ('minutes', 'toolCalls', 'reverted')}
             return result
@@ -733,9 +733,19 @@ class Evolution(Run):
         except (OSError, json.JSONDecodeError):
             pass
         sub = english_keys(sub) if isinstance(sub, dict) else {}
+        result = dict(result)
+        if result.get('valid'):
+            if not sub or not isinstance(sub.get('changes'), list) or not sub['changes']:
+                result.update(valid=False, gate='Studio did not write a valid SUBMISSION.json with changes')
+            elif not (folder / 'index.html').exists():
+                result.update(valid=False, gate='Studio did not produce index.html')
+            elif (self.root / parent['source'] / 'index.html').read_bytes() == (folder / 'index.html').read_bytes():
+                result.update(valid=False, gate='Studio left index.html unchanged from its parent')
         studio.clean_workspace(folder)
         species['team'] = {'index': species['team']['index'], 'status': 'done' if result.get('valid') else 'rejected',
-                           **{k: result.get(k) for k in ('minutes', 'toolCalls', 'tools', 'playtests', 'imagesViewed', 'timedOut', 'gate', 'reason', 'error')},
+                           **{k: result.get(k) for k in ('minutes', 'toolCalls', 'tools', 'playtests', 'imagesViewed', 'timedOut', 'stopped', 'exit', 'gate', 'reason', 'error', 'stderr')},
+                           'controllerPlaytests': result.get('controllerPlaytests', 0),
+                           'selftest': {k: result['selftest'].get(k) for k in ('sourceHash', 'verdict', 'errors')} if result.get('selftest') else None,
                            'report': str(result.get('final') or '')[:1500], 'log': f'teams/{species["id"]}.jsonl'}
         gene = sub.get('gene') if sub.get('gene') in GENES else 'mechanic'
         species.update(gene=gene, name=str(sub.get('name') or '')[:16], latin=str(sub.get('latin') or '')[:40],

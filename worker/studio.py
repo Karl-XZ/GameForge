@@ -15,12 +15,15 @@ CLI (used by the web app for the original game):
     python studio.py edit <workdir>       # applies job.json's instruction to <workdir>/index.html in place
 """
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 
@@ -58,10 +61,102 @@ def playtest_command():
     return ' '.join(playtest_argv()) + ' .'
 
 
+class LivePlaytests:
+    """Run the fixed browser test on frozen drafts, without granting the agent a host shell."""
+    def __init__(self, folder, journal):
+        self.folder, self.journal = Path(folder), Path(journal)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.checked = self.fingerprint()
+        self.count = 0
+        self.report = None
+
+    def fingerprint(self):
+        try:
+            entry = self.folder / 'index.html'
+            if entry.is_symlink():
+                return None
+            content = entry.read_bytes()
+            if len(content) > 600_000 or b'</html>' not in content.lower() or b'GameAgentBridge' not in content:
+                return None
+            return hashlib.sha256(content).hexdigest()
+        except OSError:
+            return None
+
+    def start(self):
+        self.thread.start()
+
+    def watch(self):
+        previous = None
+        while not self.stop.wait(1):
+            current = self.fingerprint()
+            if current and current == previous and current != self.checked:
+                self.check(current)
+            previous = current
+
+    def check(self, source_hash):
+        self.checked = source_hash
+        try:
+            with tempfile.TemporaryDirectory(prefix='gf-studio-play-') as temporary:
+                frozen = Path(temporary)
+                content = (self.folder / 'index.html').read_bytes()
+                if hashlib.sha256(content).hexdigest() != source_hash:
+                    return
+                (frozen / 'index.html').write_bytes(content)
+                asset_dir = self.folder / 'assets'
+                if asset_dir.is_symlink():
+                    raise ValueError('Playtest assets cannot be a symlink')
+                (frozen / 'assets').mkdir()
+                if asset_dir.exists():
+                    for asset in asset_dir.iterdir():
+                        if asset.is_symlink() or not asset.is_file():
+                            raise ValueError('Playtest assets must be regular files')
+                        shutil.copyfile(asset, frozen / 'assets' / asset.name)
+                env = {key: value for key, value in os.environ.items() if key in (
+                    'PATH', 'HOME', 'LANG', 'TMPDIR', 'USER', 'SHELL', 'PLAYWRIGHT_BROWSERS_PATH',
+                    'SYSTEMROOT', 'TEMP', 'TMP', 'USERPROFILE', 'PYTHONDONTWRITEBYTECODE')}
+                process = subprocess.run(playtest_argv() + [str(frozen)], env=env, capture_output=True,
+                                         text=True, encoding='utf-8', errors='replace', timeout=75)
+                try:
+                    report = json.loads(process.stdout)
+                except (ValueError, TypeError):
+                    report = {'verdict': 'SELFTEST_ERROR', 'errors': [process.stderr[-1200:] or 'No playtest report']}
+                self.count += 1
+                output = self.folder / '.playtest'
+                output.mkdir(exist_ok=True)
+                shots = []
+                for shot in sorted((frozen / '.playtest').glob('shot-*.png')):
+                    name = f'controller-{self.count}-{shot.name}'
+                    shutil.copyfile(shot, output / name)
+                    shots.append('.playtest/' + name)
+                report.update(sourceHash=source_hash, shots=shots, exit=process.returncode)
+        except Exception as error:
+            report = {'sourceHash': source_hash, 'verdict': 'SELFTEST_ERROR', 'errors': [str(error)[:1200]], 'shots': []}
+        self.report = report
+        self.journal.parent.mkdir(parents=True, exist_ok=True)
+        with self.journal.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps(report, ensure_ascii=False) + '\n')
+        output = self.folder / '.playtest'
+        output.mkdir(exist_ok=True)
+        temporary = output / ('controller-report.' + uuid.uuid4().hex + '.tmp')
+        temporary.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding='utf-8')
+        temporary.replace(output / 'controller-report.json')
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(80)
+        if self.thread.is_alive():
+            return {'controllerPlaytests': self.count, 'selftest': {'verdict': 'SELFTEST_ERROR', 'errors': ['Playtest did not terminate']}}
+        current = self.fingerprint()
+        if current and (not self.report or self.report.get('sourceHash') != current):
+            self.check(current)
+        return {'controllerPlaytests': self.count, 'selftest': self.report}
+
+
 def team_env():
-    data = Path(os.environ.get('GAMEFORGE_DATA_DIR') or PROJECT / '.gameforge-data').resolve()
-    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'USER', 'SHELL') if k in os.environ}
-    env.update(DEEPSEEK_API_KEY=os.environ.get('DEEPSEEK_API_KEY', ''), DSH_HOME=str(data / '.dsh'),
+    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'TMPDIR', 'USER', 'SHELL', 'PLAYWRIGHT_BROWSERS_PATH') if k in os.environ}
+    # Session snapshots require hard links, which the Studio's persistent mount does not support.
+    env.update(DEEPSEEK_API_KEY=os.environ.get('DEEPSEEK_API_KEY', ''), DSH_HOME=str(Path(tempfile.gettempdir()) / 'gameforge-dsh'),
                DSH_PERMISSION_MODE='workspace-write', PYTHONDONTWRITEBYTECODE='1')
     # dsh talks to DeepSeek's Anthropic-compatible endpoint; an OpenAI-style base URL would 404 there.
     if os.environ.get('GAMEFORGE_DSH_BASE_URL'):
@@ -69,11 +164,18 @@ def team_env():
     return env
 
 
-def summarize_log(log):
+def summarize_log(log, offset=0):
     events = []
-    for line in Path(log).read_text(encoding='utf-8', errors='replace').splitlines() if Path(log).exists() else []:
+    text = ''
+    if Path(log).exists():
+        with Path(log).open('rb') as stream:
+            stream.seek(offset)
+            text = stream.read().decode('utf-8', errors='replace')
+    for line in text.splitlines():
         try:
-            events.append(json.loads(line))
+            event = json.loads(line)
+            if isinstance(event, dict):
+                events.append(event)
         except json.JSONDecodeError:
             continue
     tools = {}
@@ -84,9 +186,10 @@ def summarize_log(log):
     session = next((e.get('sessionId') for e in events if e.get('type') == 'session'), None)
     images = sum(1 for e in events if e.get('type') == 'tool_call' and e.get('tool') == 'read_image')
     playtests = sum(1 for e in events if e.get('type') == 'tool_call' and e.get('tool') == 'bash' and 'playtest.py' in json.dumps(e.get('input', {})))
+    failure = next((e for e in reversed(events) if e.get('type') == 'error'), {})
     return {'session': session, 'toolCalls': sum(tools.values()), 'tools': tools, 'playtests': playtests, 'imagesViewed': images,
             'final': str(final.get('text') or '')[:4000], 'reason': (final.get('reason') or {}).get('kind'),
-            'error': ((final.get('reason') or {}).get('error') or {}).get('message')}
+            'error': failure.get('message') or ((final.get('reason') or {}).get('error') or {}).get('message')}
 
 
 def run_team(workdir, task, log, minutes=25, session=None, should_stop=None):
@@ -95,13 +198,23 @@ def run_team(workdir, task, log, minutes=25, session=None, should_stop=None):
     if not binary:
         raise RuntimeError('dsh (DeepSeek Harness) not found; install @deepseek-ai/dsh or set GAMEFORGE_DSH')
     workdir, log = Path(workdir), Path(log)
+    task += ('\nThe trusted controller automatically playtests each stable changed index.html and publishes '
+             '.playtest/controller-report.json plus the screenshots listed there. Read that report and open its '
+             'screenshots with read_image, then improve the game. Reports carry sourceHash; wait for a report of '
+             'your latest draft before declaring it tested. A host shell may be unavailable; use file tools and '
+             'this automatic feedback instead. Never edit the controller report or pretend a shell error is a test.')
     log.parent.mkdir(parents=True, exist_ok=True)
-    command = [binary, '--profile', 'headless', '--json'] + (['--session-id', session] if session else []) + [task]
+    command = [binary, '--profile', 'headless', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--json'] + (['--session-id', session] if session else []) + [task]
     started = time.time()
+    offset = log.stat().st_size if log.exists() else 0
+    err_path = log.with_suffix('.err')
+    err_offset = err_path.stat().st_size if err_path.exists() else 0
     with log.open('a', encoding='utf-8') as out, log.with_suffix('.err').open('a', encoding='utf-8') as err:
         process = subprocess.Popen(command, cwd=workdir, env=team_env(), stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                                    start_new_session=True)
         RUNNING.add(process)
+        feedback = LivePlaytests(workdir, log.with_suffix('.playtests.jsonl'))
+        feedback.start()
         timed_out = stopped = False
         while process.poll() is None:
             if should_stop and should_stop():
@@ -117,8 +230,30 @@ def run_team(workdir, task, log, minutes=25, session=None, should_stop=None):
                 break
             time.sleep(1)
     RUNNING.discard(process)
-    result = summarize_log(log)
+    result = summarize_log(log, offset)
+    result.update(feedback.close())
+    result['playtestsAttempted'] = result.get('playtests', 0)
+    result['playtests'] = result['controllerPlaytests']
+    with err_path.open('rb') as stream:
+        stream.seek(err_offset)
+        stderr = stream.read().decode('utf-8', errors='replace')
+    # Provider/config errors can include a URL or credential; never publish the key.
+    key = os.environ.get('DEEPSEEK_API_KEY')
+    for field in ('error', 'final'):
+        if key and result.get(field):
+            result[field] = result[field].replace(key, '[REDACTED]')
+    if key:
+        stderr = stderr.replace(key, '[REDACTED]')
+    result['stderr'] = stderr[-4000:]
+    if process.returncode and not timed_out and not stopped and not result.get('error'):
+        result['error'] = stderr.strip()[-1500:] or f'dsh exited with code {process.returncode}'
     result.update(minutes=round((time.time() - started) / 60, 1), timedOut=timed_out, stopped=stopped, exit=process.returncode)
+    result['deadlineSubmission'] = bool(timed_out and (result.get('selftest') or {}).get('verdict') == 'RUNS')
+    final_hash = feedback.fingerprint()
+    cache = {'sourceHash': final_hash, 'result': result}
+    temporary = log.with_suffix('.result.' + uuid.uuid4().hex + '.tmp')
+    temporary.write_text(json.dumps(cache, ensure_ascii=False), encoding='utf-8')
+    temporary.replace(log.with_suffix('.result.json'))
     return result
 
 
@@ -157,8 +292,23 @@ def resumable(folder, log):
     folder, log = Path(folder), Path(log)
     if not (folder / 'index.html').exists() or not log.exists():
         return None
+    cache_file = log.with_suffix('.result.json')
+    if cache_file.exists():
+        try:
+            cache = json.loads(cache_file.read_text(encoding='utf-8'))
+            summary = cache['result']
+            current = hashlib.sha256((folder / 'index.html').read_bytes()).hexdigest()
+            report = summary.get('selftest') or {}
+            if (cache.get('sourceHash') != current or report.get('sourceHash') != current or
+                    report.get('verdict') != 'RUNS' or execution_failure(summary)):
+                return None
+            ok, message = validate(folder)
+            summary.update(valid=ok, gate=message, resumed=True)
+            return summary
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     summary = summarize_log(log)
-    if not summary.get('session') or not summary.get('toolCalls'):
+    if not summary.get('session') or not summary.get('toolCalls') or summary.get('error') or summary.get('reason') == 'error':
         return None
     ok, message = validate(folder)
     stat = log.stat()
@@ -175,7 +325,13 @@ def clean_workspace(folder):
 def build_with_fixup(folder, task, log, minutes, should_stop=None):
     """Run the team; if its submission fails the static gate, send it back once with the exact error."""
     result = run_team(folder, task, log, minutes, should_stop=should_stop)
+    failure = execution_failure(result)
+    if failure:
+        result.update(valid=False, gate=failure)
+        return result
     ok, message = validate(folder)
+    if ok and result.get('selftest') and result['selftest'].get('verdict') != 'RUNS':
+        ok, message = False, 'Trusted browser self-test failed: ' + str(result['selftest'].get('errors', []))[:1000]
     if not ok and result.get('session') and not result.get('stopped'):
         retry = run_team(folder, 'Your submission was rejected by the GameForge gate: ' + message +
                          '. Fix it, rerun the playtest until it reports RUNS, and finish.', log, max(5, minutes // 3),
@@ -184,9 +340,35 @@ def build_with_fixup(folder, task, log, minutes, should_stop=None):
         result['toolCalls'] += retry.get('toolCalls', 0)
         result['minutes'] = round(result['minutes'] + retry.get('minutes', 0), 1)
         result['final'] = retry.get('final') or result['final']
-        ok, message = validate(folder)
+        result['playtests'] = result.get('playtests', 0) + retry.get('playtests', 0)
+        result['selftest'] = retry.get('selftest')
+        for field in ('reason', 'error', 'exit', 'timedOut', 'stopped'):
+            result[field] = retry.get(field)
+        failure = execution_failure(retry)
+        ok, message = (False, failure) if failure else validate(folder)
+        if ok and retry.get('selftest') and retry['selftest'].get('verdict') != 'RUNS':
+            ok, message = False, 'Trusted browser self-test failed: ' + str(retry['selftest'].get('errors', []))[:1000]
     result['valid'], result['gate'] = ok, message
     return result
+
+
+def execution_failure(result):
+    """A valid inherited HTML file is not evidence that the coding agent ran."""
+    if result.get('stopped'):
+        return 'Studio was stopped'
+    verified_deadline = (result.get('timedOut') and (result.get('selftest') or {}).get('verdict') == 'RUNS')
+    if result.get('error') and not verified_deadline:
+        return 'Studio failed: ' + str(result['error'])[:1500]
+    if result.get('timedOut') and not verified_deadline:
+        return 'Studio reached its deadline without a successful trusted browser test'
+    if not result.get('timedOut'):
+        if result.get('exit') != 0:
+            return f"Studio exited with code {result.get('exit')}"
+        if result.get('reason') != 'completed':
+            return 'Studio exited without a completed turn'
+    if not result.get('toolCalls'):
+        return 'Studio made no tool calls'
+    return None
 
 
 def origin_task(job):

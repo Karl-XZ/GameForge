@@ -1,3 +1,4 @@
+import {readRunJson} from './run-json';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -16,7 +17,7 @@ const linuxPath=(file:string)=>file.replace(/^([A-Za-z]):[\\/]/,(_,letter)=>`/mn
 async function launch(directory:string) {
   if(process.env.GAMEFORGE_DISABLE_WORKER==='1') return;
   const launchToken=randomUUID();const stateFile=path.join(directory,'state.json');
-  await atomicJson(stateFile,{...JSON.parse(await fs.readFile(stateFile,'utf8')),launchToken});
+  await atomicJson(stateFile,{...await readRunJson(stateFile),launchToken});
   const root=process.cwd();
   const log=await fs.open(path.join(directory,'worker.log'),'a');
   const env={...process.env,WSLENV:[process.env.WSLENV,'QWEN_API_KEY','QWEN_BASE_URL','DEEPSEEK_API_KEY','DEEPSEEK_BASE_URL','GAMEFORGE_RUNTIME_IMAGE'].filter(key=>key && (key===process.env.WSLENV || !!process.env[key])).join(':')};
@@ -25,12 +26,14 @@ async function launch(directory:string) {
   const child=spawn(process.platform==='win32'?'wsl.exe':executable,args,{cwd:root,env,windowsHide:true,detached:true,stdio:['ignore',log.fd,log.fd]});
   child.once('exit',async(code)=>{
     try {
-      const file=path.join(directory,'state.json');const state=JSON.parse(await fs.readFile(file,'utf8'));
+      const file=path.join(directory,'state.json');const state=await readRunJson(file);
       if(state.launchToken===launchToken && ['queued','running','stopping'].includes(state.status)) await atomicJson(file,{...state,status:'failed',error:`Worker exited (${code}); inspect worker.log and worker prerequisites`});
     }catch{}
   });
-  await new Promise<void>((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});
-  child.unref();await log.close();
+  try {
+    await new Promise<void>((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});
+    child.unref();
+  } finally {await log.close();}
 }
 
 export async function createRun(gameId:string,body:any) {
@@ -49,7 +52,7 @@ export async function createRun(gameId:string,body:any) {
     if(body.baseVersion && body.baseVersion!==base.id) throw new Error('Version conflict: refresh before starting');
     if(base.record.mode!=='side-scroller' || !base.record.gameHtml) throw new Error('Generate an HTML side-scroller first; narrative improvement is not supported yet');
     const directory=runDir(gameId,requestId);
-    const existing=await fs.readFile(path.join(directory,'state.json'),'utf8').then(JSON.parse).catch(()=>null);
+    const existing=await readRunJson(path.join(directory,'state.json')).catch(()=>null);
     if(existing) return existing;
     const runs=await listRuns(gameId);
     if(runs.some(r=>['queued','running','stopping'].includes(r.status))) throw new Error('An improvement run is already active for this game');
@@ -69,7 +72,7 @@ export async function createRun(gameId:string,body:any) {
 export async function listRuns(gameId:string) {
   const directory=path.join(dataRoot(),safeId(gameId),'runs');
   const entries=await fs.readdir(directory,{withFileTypes:true}).catch(()=>[]);
-  const runs=await Promise.all(entries.filter(e=>e.isDirectory()).map(e=>fs.readFile(path.join(directory,e.name,'state.json'),'utf8').then(JSON.parse).catch(()=>null)));
+  const runs=await Promise.all(entries.filter(e=>e.isDirectory()).map(e=>readRunJson(path.join(directory,e.name,'state.json')).catch(()=>null)));
   return (await Promise.all(runs.filter(Boolean).map(reconcileRun))).sort((a,b)=>b.createdAt.localeCompare(a.createdAt));
 }
 
@@ -110,17 +113,20 @@ async function derivedVersion(base:GameVersion,html:string,label:string) {
   return id;
 }
 
-export async function getRun(gameId:string,id:string) {
+export async function getRun(gameId:string,id:string,materialize:boolean|string=true) {
+  if(typeof materialize==='string') safeId(materialize);
   const directory=runDir(gameId,id);
-  const state=await reconcileRun(JSON.parse(await fs.readFile(path.join(directory,'state.json'),'utf8')));
-  const budget=await fs.readFile(path.join(directory,'budget.json'),'utf8').then(JSON.parse).catch(()=>null);
+  const state=await reconcileRun(await readRunJson(path.join(directory,'state.json')));
+  const budget=await readRunJson(path.join(directory,'budget.json')).catch(()=>null);
   let versions:Record<string,string>={baseline:state.baseVersion};
-  if(['completed','stopped','failed'].includes(state.status) && state.resultHtml) {
+  if(state.evolution && ['completed','stopped','failed'].includes(state.status)) versions.s0=state.baseVersion;
+  if(materialize!==false && ['completed','stopped','failed'].includes(state.status) && state.resultHtml) {
     const base=await loadVersion(gameId,state.baseVersion);if(!base) throw new Error('Missing baseline version');
     await verifyEvidence(directory,'baseline');
     if(state.baseline?.sourceHash!==digest(buildSideScrollerHtml(base.record))) throw new Error('Baseline evidence/source mismatch');
     await withGameLock(gameId,async()=>{
       for(const round of state.history||[]) {
+        if(typeof materialize==='string' && materialize!==`r${round.round}`) continue;
         await verifyEvidence(directory,round.candidate.name);
         await verifyEvidence(directory,'baseline');
         const name=`r${round.round}`;
@@ -129,6 +135,7 @@ export async function getRun(gameId:string,id:string) {
         versions[name]=await derivedVersion(base,html,`${round.promoted?'retained':'rejected'} candidate, run ${id}, round ${round.round}`);
       }
       for(const species of state.evolution?.species||[]) {
+        if(typeof materialize==='string' && materialize!==species.id) continue;
         if(species.status!=='alive' || !species.source || species.id==='s0') continue;
         await verifyEvidence(directory,species.evidence);
         const parts=String(species.source).split('/');
@@ -150,12 +157,15 @@ export async function controlRun(gameId:string,id:string,action:string) {
 }
 async function controlUnlocked(gameId:string,id:string,action:string) {
   const directory=runDir(gameId,id);
-  const state=JSON.parse(await fs.readFile(path.join(directory,'state.json'),'utf8'));
+  const state=await readRunJson(path.join(directory,'state.json'));
   if(action==='stop') {await fs.writeFile(path.join(directory,'stop'),'stop');return {ok:true};}
   if(action==='resume') {
     if(!['stopped','failed'].includes(state.status)) throw new Error('Only a stopped or failed run can resume');
     if((await listRuns(gameId)).some(r=>r.id!==id && ['queued','running','stopping'].includes(r.status))) throw new Error('Another run is active for this game');
-    await fs.rm(path.join(directory,'stop'),{force:true});await atomicJson(path.join(directory,'state.json'),{...state,status:'queued',error:null,heartbeat:Date.now()/1000});await launch(directory);return {ok:true};
+    await fs.rm(path.join(directory,'stop'),{force:true});await atomicJson(path.join(directory,'state.json'),{...state,status:'queued',error:null,heartbeat:Date.now()/1000});
+    try {await launch(directory);}
+    catch(error){await atomicJson(path.join(directory,'state.json'),{...state,status:'failed',error:'Worker could not restart; inspect worker.log and worker prerequisites'});throw error;}
+    return {ok:true};
   }
   throw new Error('Unknown run action');
 }

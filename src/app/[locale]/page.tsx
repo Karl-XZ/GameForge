@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { generationEvents } from "@/lib/generationStream";
 import { ImprovementPanel } from "@/components/ImprovementPanel";
 import { DarwinHub, type HubTab } from "@/components/darwin/DarwinHub";
 import { useLocale, useTranslations } from 'next-intl';
@@ -227,7 +228,7 @@ export default function Home() {
     }
     setLoadingStep("outline-save");
     const res = await fetch(`/api/games/${gameId}`, {
-      method: "PATCH",
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ outline }),
     });
@@ -339,7 +340,7 @@ export default function Home() {
     }
     setLoadingStep("scenes-save");
     const res = await fetch(`/api/games/${gameId}`, {
-      method: "PATCH",
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ scenes }),
     });
@@ -423,7 +424,7 @@ export default function Home() {
     }
     setLoadingStep("plan-save");
     const res = await fetch(`/api/games/${gameId}`, {
-      method: "PATCH",
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plan }),
     });
@@ -499,7 +500,7 @@ export default function Home() {
     if (!gameId) return;
     setLoadingStep("side-game-save");
     const res = await fetch(`/api/games/${gameId}`, {
-      method: "PATCH",
+      method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ gameHtml }),
     });
@@ -619,28 +620,7 @@ export default function Home() {
       if (!res.ok || !res.body) {
         throw new Error(await res.text());
       }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += dec.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          let evt: StreamEvent;
-          try {
-            evt = JSON.parse(trimmed);
-          } catch {
-            pushLog("warn", `Unparsable chunk: ${trimmed.slice(0, 200)}`);
-            continue;
-          }
-
+      for await (const evt of generationEvents(res.body) as AsyncIterable<StreamEvent>) {
           if (evt.type === "game") {setGameId(evt.gameId);continue;}
       if (evt.type === "init") {
             setProgress((p) => ({
@@ -665,8 +645,7 @@ export default function Home() {
             setError(evt.error);
             pushLog("error", evt.error);
           }
-	      }
-	    }
+      }
     } catch (e: any) {
       if (e?.name === "AbortError") {
         pushLog("warn", t('errors.cancelled'));

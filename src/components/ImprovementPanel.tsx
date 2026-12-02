@@ -16,14 +16,14 @@ export function ImprovementPanel({gameId,locale,onApply}:{gameId:string;locale:s
   const refresh=useCallback(async(id?:string)=>{
     const v=await api(`/api/versions/${gameId}`);setVersions(v.versions);setCurrent(v.current);setLeft(x=>x||v.current);setRight(x=>x||v.current);
     setRuns((await api(`/api/improve/${gameId}`)).runs);
-    if(id){const r=(await api(`/api/improve/${gameId}/${id}`)).run;setRun(r);setLeft(r.baseVersion);if(r.status==='completed')setRight(r.versions?.[r.retained]||v.current);}
+    if(id){const r=(await api(`/api/improve/${gameId}/${id}?summary=evolution`)).run;setRun(r);setLeft(r.baseVersion);if(r.status==='completed')setRight(r.versions?.[r.retained]||v.current);}
   },[gameId]);
   useEffect(()=>{let live=true;setRun(null);setLeft('');setRight('');setError('');
     (async()=>{try{const data=await api(`/api/improve/${gameId}`);if(live)await refresh(data.runs[0]?.id);}catch(e){if(live)setError(String(e));}})();return()=>{live=false};
   },[gameId,refresh]);
   const runId=run?.id,runStatus=run?.status;
   useEffect(()=>{if(!runId || !['queued','running','stopping'].includes(runStatus))return;
-    const timer=setInterval(()=>api(`/api/improve/${gameId}/${runId}`).then(d=>{setRun(d.run);if(d.run.status==='completed')refresh(runId);}).catch(e=>setError(String(e))),2500);return()=>clearInterval(timer);
+    const timer=setInterval(()=>api(`/api/improve/${gameId}/${runId}?summary=evolution`).then(d=>{setRun(d.run);if(d.run.status==='completed')refresh(runId);}).catch(e=>setError(String(e))),2500);return()=>clearInterval(timer);
   },[gameId,runId,runStatus,refresh]);
   async function action(fn:()=>Promise<void>){setBusy(true);setError('');try{await fn();}catch(e){setError(String(e));}finally{setBusy(false);}}
   const active=run&&['queued','running','stopping'].includes(run.status);
